@@ -1,0 +1,56 @@
+FROM node:20-alpine AS node-builder
+
+WORKDIR /app
+
+COPY . .
+RUN npm install
+RUN npm run build
+
+FROM php:8.3-apache
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install system dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git curl libfreetype6-dev libjpeg-dev libpng-dev libonig-dev libzip-dev zip unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install PHP extensions (only required ones; not built-in like json/tokenizer)
+# pdo, pdo_mysql, mbstring are essential for Laravel; gd needs dev libs; curl for Sancton; xml for views
+# Do NOT install json/tokenizer as they are built into PHP 8.3
+RUN docker-php-ext-install pdo pdo_mysql mbstring \
+    && docker-php-ext-install gd \
+    && docker-php-ext-install xml \
+    && docker-php-ext-install curl \
+    && a2enmod rewrite
+
+# Install Composer
+RUN php -r "copy('https://getcomposer.org/installer', 'composer-setup.php');" \
+    && php composer-setup.php --install-dir=/usr/local/bin --filename=composer \
+    && php -r "unlink('composer-setup.php');"
+
+WORKDIR /var/www
+
+# Copy built Vite assets from node-builder stage
+COPY --from=node-builder /app/public/build ./public/build
+
+# Copy project source files
+COPY . .
+
+# Remove any existing .env to avoid conflicts with Vercel environment variables
+RUN rm -f .env
+
+# Install production Composer dependencies (use composer.lock for determinism)
+RUN composer install --no-dev --optimize-autoloader --no-interaction
+
+# Configure Apache DocumentRoot to Laravel's public directory
+RUN sed -ri -e 's!/var/www/html!/var/www/public!g' /etc/apache2/sites-available/000-default.conf \
+    && sed -ri -e 's!/var/www/html!/var/www/public!g' /etc/apache2/conf-available/php.conf
+
+# Do NOT copy .env.example to .env
+# Do NOT run php artisan key:generate
+# Environment variables will be injected by Vercel dashboard
+
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+CMD ["/entrypoint.sh"]
